@@ -187,3 +187,80 @@ test("messageState counts characters and allows 1 to 2000 non-blank characters",
   assert.equal(L.messageState("x".repeat(2001)).canSend, false);
   assert.equal(L.messageState("x".repeat(2001)).counter, "2001 / 2000");
 });
+
+// ---- parseSse -------------------------------------------------------------------------------------
+
+// Feeds the chunks one by one, as the stream reader does, and collects every event.
+function feed(chunks) {
+  let rest = "";
+  const events = [];
+  for (const chunk of chunks) {
+    const parsed = L.parseSse(rest + chunk);
+    events.push(...parsed.events);
+    rest = parsed.rest;
+  }
+  return { events, rest };
+}
+
+test("parseSse reads one complete frame", () => {
+  assert.deepEqual(L.parseSse('event: delta\ndata: {"text":"Hi"}\n\n'), { events: [{ event: "delta", data: { text: "Hi" } }], rest: "" });
+});
+
+test("parseSse: empty input and a partial frame give no events", () => {
+  assert.deepEqual(L.parseSse(""), { events: [], rest: "" });
+  assert.deepEqual(L.parseSse('event: delta\ndata: {"te'), { events: [], rest: 'event: delta\ndata: {"te' });
+});
+
+test("parseSse joins a frame split across chunks at any point", () => {
+  const body = 'event: delta\ndata: {"text":"Warm oak"}\n\nevent: done\ndata: {"messages":[]}\n\n';
+  for (let cut = 0; cut <= body.length; cut += 1) {
+    const { events, rest } = feed([body.slice(0, cut), body.slice(cut)]);
+    assert.deepEqual(events, [{ event: "delta", data: { text: "Warm oak" } }, { event: "done", data: { messages: [] } }], `cut at ${cut}`);
+    assert.equal(rest, "");
+  }
+});
+
+test("parseSse reads several frames from one chunk, in order", () => {
+  const body = ["a", "b", "c"].map((t) => `event: delta\ndata: {"text":"${t}"}\n\n`).join("");
+  assert.deepEqual(L.parseSse(body).events.map((e) => e.data.text), ["a", "b", "c"]);
+});
+
+test("parseSse accepts \r\n and \r line endings, also split between chunks", () => {
+  const crlf = 'event: delta\r\ndata: {"text":"x"}\r\n\r\nevent: done\r\ndata: {}\r\n\r\n';
+  assert.deepEqual(L.parseSse(crlf).events, [{ event: "delta", data: { text: "x" } }, { event: "done", data: {} }]);
+  for (let cut = 0; cut <= crlf.length; cut += 1) {
+    assert.equal(feed([crlf.slice(0, cut), crlf.slice(cut)]).events.length, 2, `cut at ${cut}`);
+  }
+  assert.deepEqual(L.parseSse('event: done\rdata: {}\r\r').events, [{ event: "done", data: {} }]);
+});
+
+test("parseSse skips comment lines and unknown fields", () => {
+  const body = ': keep-alive\n\n: note\nevent: delta\nid: 7\nretry: 10\ndata: {"text":"y"}\n\n';
+  assert.deepEqual(L.parseSse(body).events, [{ event: "delta", data: { text: "y" } }]);
+});
+
+test("parseSse ignores malformed JSON and frames without data, without throwing", () => {
+  const body = 'event: delta\ndata: {not json\n\nevent: delta\n\nevent: delta\ndata: {"text":"ok"}\n\n';
+  assert.deepEqual(L.parseSse(body).events, [{ event: "delta", data: { text: "ok" } }]);
+  assert.deepEqual(L.parseSse("\n\n\n\n").events, []);
+  assert.deepEqual(L.parseSse(null), { events: [], rest: "" });
+});
+
+test("parseSse: a frame without an event name is a message; data without a space after the colon works", () => {
+  assert.deepEqual(L.parseSse('data:{"a":1}\n\n').events, [{ event: "message", data: { a: 1 } }]);
+});
+
+test("parseSse keeps markup as plain string data", () => {
+  const text = '<img src=x onerror=alert(1)>\n"quoted"';
+  const body = `event: delta\ndata: ${JSON.stringify({ text })}\n\n`;
+  assert.equal(L.parseSse(body).events[0].data.text, text);
+});
+
+test("parseSse handles very long data", () => {
+  const text = "w".repeat(200_000);
+  const body = `event: delta\ndata: ${JSON.stringify({ text })}\n\n`;
+  const chunks = body.match(/[\s\S]{1,997}/g);
+  const { events } = feed(chunks);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].data.text.length, 200_000);
+});
