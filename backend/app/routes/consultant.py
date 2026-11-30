@@ -1,5 +1,6 @@
 import json
 import logging
+import threading
 import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -203,8 +204,18 @@ def _reply_events(stream, conversation_id: str, question: str, deadline: float, 
     """
     parts: list[str] = []
     settled = False  # True once the outcome (stored reply or error) is decided
+    cut = threading.Event()
+
+    def cut_off():  # a stalled read is not ended by the per-read SDK timeout soon enough: closing the stream ends it
+        cut.set()
+        stream.close()
+
+    timer = threading.Timer(max(0.0, deadline - time.monotonic()), cut_off)
+    timer.daemon = True
+    timer.start()
     try:
         try:
+            ended = False
             for event in stream:
                 if time.monotonic() > deadline:
                     raise TimeoutError
@@ -213,11 +224,13 @@ def _reply_events(stream, conversation_id: str, question: str, deadline: float, 
                     parts.append(event.delta)
                     yield _sse("delta", {"text": event.delta})
                 elif kind in ("response.completed", "response.incomplete"):
+                    ended = True
                     break  # incomplete (token limit reached) keeps its text, as the plain endpoint does
                 elif kind in ("response.failed", "error"):
                     raise _StreamFailed
-            if time.monotonic() > deadline:
-                raise TimeoutError
+            timer.cancel()
+            if cut.is_set() and not ended:
+                raise TimeoutError  # the time limit closed the stream before the reply was complete
             reply = "".join(parts).strip()
             if not reply:
                 raise ValueError("empty reply")
@@ -228,9 +241,13 @@ def _reply_events(stream, conversation_id: str, question: str, deadline: float, 
             yield _sse("error", {"message": FAILED})
             return
         settled = True
-        on_saved()
+        try:
+            on_saved()
+        except Exception as error:  # the reply is stored: a failed audit entry must not hide it
+            log.warning("Audit of a streamed reply failed: %s", type(error).__name__)
         yield _sse("done", {"messages": _shown(question, saved)})
     finally:
+        timer.cancel()
         stream.close()
         partial = "".join(parts).strip()
         if not settled and partial:
@@ -242,16 +259,38 @@ def _reply_events(stream, conversation_id: str, question: str, deadline: float, 
 
 
 _END = object()
+# Streams wait on OpenAI in worker threads of their own, so they can never use up the default pool that every
+# sync route shares. A ninth concurrent stream waits for a free thread.
+STREAM_THREADS = anyio.CapacityLimiter(8)
 
 
 async def _relay(events: Iterator[str]) -> AsyncIterator[str]:
-    """Runs the blocking generator in the threadpool and closes it as soon as the response ends, even on a disconnect."""
+    """Runs the blocking generator in the stream threads and closes it as soon as the response ends."""
     try:
-        while (frame := await anyio.to_thread.run_sync(next, events, _END)) is not _END:
+        while (frame := await anyio.to_thread.run_sync(next, events, _END, limiter=STREAM_THREADS)) is not _END:
             yield frame
     finally:
         with anyio.CancelScope(shield=True):
-            await anyio.to_thread.run_sync(events.close)
+            await anyio.to_thread.run_sync(events.close, limiter=STREAM_THREADS)
+
+
+class _EventStream(StreamingResponse):
+    """Closes the reply generator and the OpenAI stream however the response ends, even when it is cancelled
+    before the body is first read (then `_relay` never ran). Closing twice is harmless."""
+
+    def __init__(self, events: Iterator[str], upstream):
+        super().__init__(
+            _relay(events), media_type="text/event-stream", headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"}
+        )
+        self._events, self._upstream = events, upstream
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(self._events.close, limiter=STREAM_THREADS)
+                await anyio.to_thread.run_sync(self._upstream.close, limiter=STREAM_THREADS)
 
 
 @router.post("/messages/stream")
@@ -267,7 +306,4 @@ def stream_message(project_id: UUID, body: MessageBody, user: CurrentUser = Depe
     def on_saved():
         audit("consultant.message", user.id, studio_id=project["studio_id"], project_id=project["id"])
 
-    events = _reply_events(stream, conversation["id"], body.message, deadline, on_saved)
-    return StreamingResponse(
-        _relay(events), media_type="text/event-stream", headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"}
-    )
+    return _EventStream(_reply_events(stream, conversation["id"], body.message, deadline, on_saved), stream)
