@@ -158,3 +158,9 @@ in both environments; the account needed credit first. Pages: [open-items](open-
 `main` fast-forwarded to `dev` (`5e7ad2e`) on the user's request, bringing the walking figure and the streamed
 consultant reply; both production services deployed by hand. `test_deployed.py` 9 passed with `DEPLOY_ENV=production`;
 one streamed reply through production: 200, the first words after 9.7 s, 54 deltas, ended with `done`.
+
+## [2026-11-30] docs | Consultant stream proposed to the project owner
+Pull request #38 to the owner's `dev`: only the streamed consultant reply, rebuilt on top of the owner's `dev`
+(branch `feature/consultant-stream-upstream`, the wiki text written for the owner's pages). It names the overlapping #21
+and #5. #36 (brick figure against `main`, with deployment commits) was closed on the user's decision; the brick figure
+is not proposed because the owner's landing page already has a walking marble figure.
