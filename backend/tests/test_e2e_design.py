@@ -7,12 +7,14 @@ sees nothing. No chat message is ever sent to the model: the POST is blocked in 
 Starts the backend and the static frontend itself unless they are already running.
 """
 
+import json
 import sys
 import time
 from types import SimpleNamespace
 from urllib.parse import quote
 
 import pytest
+from playwright.sync_api import expect
 
 from tests.conftest import needs_supabase
 from tests.test_design import PNG
@@ -380,6 +382,7 @@ def test_consultant_page_starts_empty_and_limits_the_message(servers, page, worl
         return route.continue_()
 
     page.route("**/consultant/messages", block)
+    page.route("**/consultant/messages/stream", block)
 
     sign_in(page, world.client, f"consultant.html?project={world.pid}")
     page.get_by_role("heading", name="Design consultant", level=1).wait_for()
@@ -427,3 +430,122 @@ def test_consultant_page_starts_empty_and_limits_the_message(servers, page, worl
     assert page.locator("#plan-link").get_attribute("href") == f"editor.html?project={world.pid}"
     page.set_viewport_size({"width": 390, "height": 800})
     assert not overflows(page)
+
+
+# ---- consultant: the streamed answer ---------------------------------------------------------------------
+# The stream endpoint is answered in the browser with a scripted SSE body, so no message reaches the model.
+
+STREAM = "**/consultant/messages/stream"
+FAILED = "The design consultant could not answer. Please try again."
+STAMP = "2026-11-30T10:00:00+00:00"
+
+
+def sse(*frames) -> str:
+    return "".join(f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in frames)
+
+
+def stored(question, answer):
+    return ("done", {"messages": [{"role": "user", "content": question, "created_at": STAMP},
+                                  {"role": "assistant", "content": answer, "created_at": STAMP}]})  # fmt: skip
+
+
+def answer_stream(page, body, status=200, content_type="text/event-stream"):
+    """Serves every POST to the stream endpoint with `body` and records what the page sent."""
+    sent = []
+
+    def handle(route):
+        sent.append({"body": route.request.post_data_json, "auth": route.request.headers.get("authorization", "")})
+        route.fulfill(status=status, content_type=content_type, body=body)
+
+    page.route(STREAM, handle)
+    return sent
+
+
+def open_consultant(page, world):
+    sign_in(page, world.client, f"consultant.html?project={world.pid}")
+    page.get_by_role("heading", name="Design consultant", level=1).wait_for()
+    page.get_by_text("No messages yet. Ask your first question below.").wait_for()
+
+
+def ask(page, text):
+    page.get_by_label("Your message").fill(text)
+    page.get_by_role("button", name="Send").click()
+
+
+def watch_for_elements(page):
+    """Records any element (img, script, b...) added inside the thread, including in the growing bubble."""
+    page.evaluate(
+        """() => { window.__added = [];
+          new MutationObserver((records) => records.forEach((r) => r.addedNodes.forEach((n) => {
+            if (n.nodeType === 1) n.querySelectorAll('img, script, b').forEach((e) => window.__added.push(e.tagName));
+            if (n.nodeType === 1 && ['IMG', 'SCRIPT', 'B'].includes(n.tagName)) window.__added.push(n.tagName);
+          }))).observe(document.querySelector('#thread'), { childList: true, subtree: true }); }"""
+    )
+
+
+def test_consultant_streams_the_reply_and_resets_the_composer(servers, page, world):
+    sent = answer_stream(page, sse(("delta", {"text": "Warm "}), ("delta", {"text": "oak "}), ("delta", {"text": "floors."}),
+                                   stored("Which floor?", "Warm oak floors.")))  # fmt: skip
+    open_consultant(page, world)
+    ask(page, "  Which floor?  ")
+
+    page.get_by_text("Reply complete").wait_for()
+    texts = page.locator("#thread .msg-text").all_inner_texts()
+    assert texts == ["Which floor?", "Warm oak floors."]
+    assert page.locator("#thread > li.assistant time").get_attribute("datetime") == STAMP
+    assert sent == [{"body": {"message": "Which floor?"}, "auth": sent[0]["auth"]}] and sent[0]["auth"].startswith("Bearer ")
+    # The composer is ready for the next question; nothing is left marked busy.
+    assert page.get_by_label("Your message").input_value() == ""
+    assert page.locator("#message-counter").inner_text() == "0 / 2000"
+    assert page.get_by_role("button", name="Send").is_disabled()
+    assert page.locator("[aria-busy]").count() == 0
+    assert page.get_by_text("No messages yet.").is_hidden()
+    assert page.locator("#chat-error").inner_text() == ""
+
+
+@pytest.mark.parametrize(
+    "body",
+    [sse(("delta", {"text": "Half an ans"}), ("error", {"message": FAILED})), sse(("delta", {"text": "Cut off mid"}))],
+    ids=["error-event", "ended-without-done"],
+)
+def test_consultant_stream_failure_shows_the_message(servers, page, world, body):
+    answer_stream(page, body)
+    open_consultant(page, world)
+    ask(page, "Will this fail?")
+
+    page.locator("#chat-error").get_by_text(FAILED).wait_for()
+    # The thread is reloaded from the server (nothing was stored there by this scripted answer): no half bubble stays.
+    expect(page.locator("#thread > li")).to_have_count(0)
+    assert page.get_by_label("Your message").input_value() == ""
+    assert page.locator("[aria-busy]").count() == 0
+    assert page.get_by_label("Your message").is_editable()
+
+
+def test_consultant_stream_markup_stays_text(servers, page, world):
+    dialogs = []
+    page.on("dialog", lambda dialog: (dialogs.append(dialog.message), dialog.dismiss()))
+    answer_stream(page, sse(("delta", {"text": MARKUP[:20]}), ("delta", {"text": MARKUP[20:]}), stored(MARKUP, MARKUP)))
+    open_consultant(page, world)
+    watch_for_elements(page)
+    ask(page, MARKUP)
+
+    page.get_by_text("Reply complete").wait_for()
+    assert page.locator("#thread .msg-text").all_inner_texts() == [MARKUP, MARKUP]
+    assert page.evaluate("window.__added") == []
+    assert page.evaluate("window.__xss === undefined")
+    assert page.locator("#thread img, #thread script, #thread b").count() == 0
+    assert dialogs == []
+
+
+def test_consultant_limit_reached_keeps_the_typed_text(servers, page, world):
+    answer_stream(page, json.dumps({"success": False, "error": "Daily message limit reached. Please come back tomorrow."}),
+                  status=429, content_type="application/json")  # fmt: skip
+    open_consultant(page, world)
+    ask(page, "One more question")
+
+    page.locator("#chat-error").get_by_text("Daily message limit reached. Please come back tomorrow.").wait_for()
+    assert page.get_by_label("Your message").input_value() == "One more question"
+    assert page.locator("#thread > li").count() == 0
+    assert page.get_by_text("No messages yet. Ask your first question below.").is_visible()
+    assert page.get_by_role("button", name="Send").is_enabled()
+    assert page.locator("[aria-busy]").count() == 0
