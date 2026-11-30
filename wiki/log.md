@@ -144,3 +144,12 @@ cut), 30 s overall limit, generic error text, partial text stored on a browser d
 The page grows the answer bubble with `textContent` (`apiStream`, pure `parseSse`). Commits `6072dcd`, `f4aa9b6`,
 `307a5cb`, `6781950`, `ebc3cab`; review fixes `75336f3`, `c085f8c`, `fc1f421` (deadline timer, own thread limit, cleanup on early cancel, audit failure; 35 stream tests). Backend 239 passed, 9 skipped, 2 failed (the two known `test_e2e.py` journeys);
 frontend 53 passed. Pages: [architecture](architecture.md), [testing](testing.md).
+
+## [2026-11-30] build | Consultant stream and walking figure on dev
+Merged `feature/consultant-streaming` into `dev` (`bbd74fb`); the walking figure was fast-forwarded into `dev` before
+(`fc6fa7a`). Reviews: streaming security review found nothing; the code review's six findings were fixed (deadline timer,
+complete replies kept, a limit of 8 stream threads, stream closed on early cancel, audit failure still sends `done`, a
+disconnect test). The walking figure review found low items only. On merged `dev`: frontend 61 passed, and the consultant,
+stream, home, hardening and deploy-config tests 159 passed. Deployed to the dev environment. Through Railway the stream
+answered 200 `text/event-stream`, the first words after 7.9 s, 64 deltas, ended with `done`. `OPENAI_API_KEY` was set
+in both environments; the account needed credit first. Pages: [open-items](open-items.md).

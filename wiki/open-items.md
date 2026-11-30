@@ -45,6 +45,12 @@ Studio branding, project dossier and export, 3D renderings: designs are in
 
 ## Smaller
 
+- **Walking brick figure** (review, 2026-11-30): the shadow is clipped at about 700 px wide in the stacked layout; the
+  figure jumps to a new spot when the window is resized mid-walk; `test_reassembled_figure_is_back_in_one_piece`
+  compares two gait phases and may be flaky. The four fake-clock walk tests fail against a remote site
+  (`E2E_SITE_URL`) although the figure runs there with no errors; they pass locally.
+- **Consultant stream:** the first words take about 8 s (the model reasons first); the composer shows the status
+  meanwhile. No test covers the "reply complete just before the deadline" path.
 - **Brick figure** (code review, 2026-11-30):
   - The reserved figure box disappears when WebGL is missing, which shifts the layout.
   - The headline is cramped from 768 to about 900 px.
