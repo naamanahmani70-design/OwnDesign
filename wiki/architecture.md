@@ -70,7 +70,8 @@ Quotas: 20 projects per client per studio, 500 versions per project.
 
 Design assistance (`backend/app/routes/design.py`, `consultant.py`, catalog in `backend/app/catalog.py`):
 `GET /v1/catalog`; under `/v1/projects/{id}`: `brief`, `finishes`, `assets`, `moodboard`
-(GET and PUT, assets POST and DELETE), `consultant/messages` (GET, POST). Every write goes through
+(GET and PUT, assets POST and DELETE), `consultant/messages` (GET, POST), `consultant/messages/stream`
+(POST, server-sent events). Every write goes through
 `_writable_project`, which refuses a suspended studio.
 
 - **Images:** private bucket `project-assets`, no storage policies. The backend checks the file's bytes
@@ -84,5 +85,19 @@ Design assistance (`backend/app/routes/design.py`, `consultant.py`, catalog in `
   system prompt. A failed call keeps its slot. The OpenAI client is a FastAPI dependency (`get_openai`)
   so tests replace it. `OPENAI_API_KEY` and `OPENAI_MODEL` are read from `backend/.env`; without a key
   the endpoint answers 503.
+- **Consultant streaming:** `POST .../consultant/messages/stream` is what the page uses; the plain
+  `POST .../consultant/messages` stays (same checks, shared through `_start_turn`). Every check before the
+  paid call (401, 403 suspended studio, 404, 422, 503 no key, 429 cap) and a failure to open the OpenAI stream
+  (502) answer as plain JSON. Then `text/event-stream` (`Cache-Control: no-store`, `X-Accel-Buffering: no`)
+  with frames `event: <name>\ndata: <json>\n\n`: `delta {text}` per `response.output_text.delta`, then
+  `done {messages: [user, assistant]}` after the reply is stored once (cut at 8000 characters) and audited, or
+  one `error {message}` with a generic sentence on a failure, an empty reply, `response.failed`/`error` events
+  or the overall 30 s limit (SDK timeout plus a monotonic deadline). An error stores no answer; the question
+  keeps its slot. **Disconnect rule:** if the browser goes away mid-answer, the generator is closed
+  (`_relay` closes it even on cancellation), the OpenAI stream is closed and the partial text is stored when
+  non-empty, so the thread matches what was billed. Only the exception type is logged. The `NoStore` and
+  `BodyLimit` middlewares are pure ASGI, so nothing buffers the stream. Frontend: `apiStream` in `api.js`,
+  pure `parseSse` in `design-logic.js`; the bubble grows with `textContent` only, the log is `aria-busy`
+  while it grows, and the status reads "Reply complete" at the end.
 - **Frontend:** `design.html` (brief, materials, moodboard tabs), `consultant.html`; pure logic in
   `frontend/js/design-logic.js`.

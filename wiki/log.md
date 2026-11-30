@@ -136,3 +136,11 @@ Decorative 3D figure of generic studded bricks in the hero that comes apart and 
 branch `feature/brick-figure`). three.js 0.180.0 vendored with checksums. Commits `0594912` to `de7633b`.
 Frontend 43 passed; `test_e2e_home.py` 13 passed. The code review found no critical or high issues; the low items are in
 [open-items](open-items.md). Pages: [design](design.md), [architecture](architecture.md), [testing](testing.md).
+
+## [2026-11-30] build | Consultant streams its answer
+New `POST /v1/projects/{id}/consultant/messages/stream` (server-sent events: `delta`, `done`, `error`); the checks
+before the paid call are shared with the plain endpoint and still answer as JSON. Reply stored once (8000-character
+cut), 30 s overall limit, generic error text, partial text stored on a browser disconnect, OpenAI stream always closed.
+The page grows the answer bubble with `textContent` (`apiStream`, pure `parseSse`). Commits `6072dcd`, `f4aa9b6`,
+`307a5cb`, `6781950`, `ebc3cab`. Backend 239 passed, 9 skipped, 2 failed (the two known `test_e2e.py` journeys);
+frontend 53 passed. Pages: [architecture](architecture.md), [testing](testing.md).
