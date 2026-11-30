@@ -21,6 +21,10 @@ First E2E run needs `uv run playwright install chromium`. Integration and E2E te
 | `backend/tests/test_deploy_config.py` | unit, edge | cloud frontend's `config.js` generator: missing, empty, malformed, injected, secret and JWT values, key length bounds, repeated runs (needs `sh`) |
 | `backend/tests/test_deployed.py` | smoke | a deployed environment: health, CORS, headers, `config.js` without secrets, API docs; skipped unless `DEPLOY_SITE_URL` and `DEPLOY_API_URL` are set |
 | `backend/tests/test_e2e_home.py` | end to end, edge | home page brick figure: canvas drawn, no console errors, static with reduced motion, removed without WebGL, no horizontal scroll at 375 px; needs only the static server |
+| `backend/tests/test_consultant.py` | integration, edge | consultant (plain endpoint) with a fake OpenAI client: context, privacy, cap, failure, injection, tag escaping |
+| `backend/tests/test_consultant_stream.py` | integration, edge | streamed consultant with a fake streaming client: delta order, stored reply, headers, markup as data, incomplete, 8000-character cut, empty/blank/exception/failed/error-event, 502 before the stream, time limit, disconnect saves partial text and closes the stream, 401/403/404/422/503/429 as JSON, two concurrent requests at the cap |
+| `backend/tests/test_e2e_design.py` | end to end, edge | brief, materials, moodboard; consultant page limits; streamed reply (SSE body served by `page.route`): text appears and composer resets, error event and a stream without `done`, markup stays text, 429 keeps the typed text |
+| `frontend/tests/design-logic.test.js` | unit, edge | brief, finishes, moodboard, uploads, message limits; `parseSse`: split frames at every cut, several frames per chunk, `\r\n` and `\r`, comments, malformed JSON, empty input, 200 000-character data |
 | `frontend/tests/bricks-logic.test.js` | unit, edge | brick figure: count, palette, no overlap, grounded, seeded scatter, timeline at boundaries, negative, huge, NaN and infinite `t` |
 | `frontend/tests/plan.test.js` | unit | plan functions: add, move, remove, undo, rooms from the wizard |
 | `frontend/tests/studio.test.js` | unit, edge | dashboard metrics, activity sentences, project filter |
@@ -31,7 +35,12 @@ End to end, regression (both full suites) and edge cases for the change (`CLAUDE
 
 ## Last result
 
-2026-11-30 (Railway deployment, branch `dev`): backend 190 passed, 9 skipped (`test_deployed.py` without a
+2026-11-30 (consultant streaming, branch `feature/consultant-streaming`): backend 239 passed, 9 skipped, **2 failed**
+(the same two `test_e2e.py` journeys as below, failing before the change); frontend 53 passed. New: 31 tests in
+`test_consultant_stream.py`, 5 browser tests in `test_e2e_design.py`, 10 `parseSse` tests. A manual check through
+uvicorn showed frames arriving one by one and the upstream stream closed after a client disconnect.
+
+Earlier, 2026-11-30 (Railway deployment, branch `dev`): backend 190 passed, 9 skipped (`test_deployed.py` without a
 target), **2 failed**; frontend 31 passed. The two failures are `test_guest_builds_plan_registers_and_saves` and
 `test_designer_opens_studio_invites_and_revises_client_plan` in `test_e2e.py`: they time out after sign-up. They
 failed the same way before the change, most likely because email confirmation is on in the live Supabase project

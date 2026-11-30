@@ -1,5 +1,5 @@
 // Design consultant chat for one saved project (?project=<id>). Only messages returned by the API are shown.
-import { api, requireSession, signOut } from "../api.js";
+import { api, apiStream, requireSession, signOut } from "../api.js";
 import { messageState } from "../design-logic.js";
 import { planThumbnail } from "../thumbnail.js";
 import { $, formatDate, h, run, showStudio } from "../ui.js";
@@ -41,29 +41,75 @@ function refreshComposer() {
   $("#send").disabled = !canSend || $("#message").readOnly;
 }
 
+const FAILED = "The design consultant could not answer. Please try again.";
+
+// The question and an empty answer bubble are shown at once; the bubble grows with each streamed piece of text.
+// While it grows the conversation log is marked busy, so screen readers announce the reply once, not word by word.
 async function send() {
   const box = $("#message");
   const { canSend } = messageState(box.value);
   if (!canSend || box.readOnly) return;
+  const question = box.value.trim();
   // readOnly (not disabled) while sending: the text stays readable and focus is not lost.
   box.readOnly = true;
   refreshComposer();
   $("#chat-error").textContent = "";
   $("#chat-status").textContent = "The consultant is writing a reply…";
+
+  const log = $("#thread").parentElement;
+  const pending = [messageNode({ role: "user", content: question }), messageNode({ role: "assistant", content: "" })];
+  const [, bubble] = pending;
+  const bubbleText = bubble.querySelector(".msg-text");
+  bubble.setAttribute("aria-busy", "true");
+  log.setAttribute("aria-busy", "true");
+  $("#thread").append(...pending);
+  $("#thread-empty").hidden = true;
+  bubble.scrollIntoView({ block: "nearest" });
+
+  let stored = null;
+  let failure = null;
   try {
-    append(await api(`${base}/consultant/messages`, { method: "POST", body: { message: box.value.trim() } }));
-    box.value = "";
+    await apiStream(`${base}/consultant/messages/stream`, { message: question }, {
+      onEvent: ({ event, data }) => {
+        if (stored || failure) return;
+        if (event === "delta" && typeof data?.text === "string") {
+          bubbleText.textContent += data.text; // model output: text only, never markup
+          bubble.scrollIntoView({ block: "nearest" });
+        } else if (event === "done" && Array.isArray(data?.messages)) {
+          stored = data.messages;
+        } else if (event === "error") {
+          failure = typeof data?.message === "string" && data.message ? data.message : FAILED;
+        }
+      },
+    });
+    if (stored) {
+      pending.forEach((node) => node.remove());
+      append(stored);
+      box.value = "";
+      $("#chat-status").textContent = "Reply complete";
+    } else {
+      // An error event, or a stream that ended without its final event. The question is already stored (a failed
+      // answer may have been billed), so the thread is reloaded to show what was kept and the box is cleared.
+      $("#chat-error").textContent = failure ?? FAILED;
+      await reloadThread().catch(() => pending.forEach((node) => node.remove()));
+      box.value = "";
+      $("#chat-status").textContent = "";
+    }
   } catch (error) {
-    // 429 / 502 / 503 carry a friendly sentence. After a 429 nothing was stored, so the typed text stays.
-    // After any other server error the question is already stored (a failed answer may have been billed),
-    // so the thread is reloaded to show it and the box is cleared, instead of sending a duplicate.
+    // The request was refused before any answer: 429 / 502 / 503 carry a friendly sentence. After a 429 or 503
+    // nothing was stored, so the typed text stays. After a 502 the question is already stored, so the thread is
+    // reloaded to show it and the box is cleared, instead of sending a duplicate.
+    pending.forEach((node) => node.remove());
+    $("#thread-empty").hidden = $("#thread").children.length > 0;
     $("#chat-error").textContent = error.message || "Something went wrong.";
+    $("#chat-status").textContent = "";
     if (error.status === 502) {
       await reloadThread().catch(() => {});
       box.value = "";
     }
   } finally {
-    $("#chat-status").textContent = "";
+    bubble.removeAttribute("aria-busy");
+    log.removeAttribute("aria-busy");
     box.readOnly = false;
     refreshComposer();
     box.focus();

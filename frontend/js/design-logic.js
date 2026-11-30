@@ -157,3 +157,36 @@ export function messageState(text, max = MAX_MESSAGE) {
   const length = String(text ?? "").length;
   return { length, canSend: String(text ?? "").trim().length > 0 && length <= max, counter: `${length} / ${max}` };
 }
+
+// Server-sent events: splits the text received so far into complete frames.
+// Returns { events: [{ event, data }], rest }, where `rest` is the unfinished tail to prepend to the next chunk.
+// Data is JSON; a frame with malformed JSON or without data is skipped. Comment lines (":") and other fields are ignored.
+export function parseSse(buffer) {
+  let text = String(buffer ?? "");
+  // A trailing "\r" after other text may be the first half of "\r\n" split between chunks: keep it for the next
+  // round. After a line break it ends the frame either way (a "\n" that follows only adds a blank line).
+  const held = /[^\r\n]\r$/.test(text) ? "\r" : "";
+  text = (held ? text.slice(0, -1) : text).replace(/\r\n?/g, "\n");
+  const end = text.lastIndexOf("\n\n");
+  if (end === -1) return { events: [], rest: text + held };
+  const events = [];
+  for (const frame of text.slice(0, end).split("\n\n")) {
+    let event = "message";
+    const data = [];
+    for (const line of frame.split("\n")) {
+      if (line === "" || line.startsWith(":")) continue;
+      const colon = line.indexOf(":");
+      const field = colon === -1 ? line : line.slice(0, colon);
+      const value = colon === -1 ? "" : line.slice(colon + 1).replace(/^ /, "");
+      if (field === "event") event = value;
+      else if (field === "data") data.push(value);
+    }
+    if (!data.length) continue;
+    try {
+      events.push({ event, data: JSON.parse(data.join("\n")) });
+    } catch {
+      // malformed frame: skipped
+    }
+  }
+  return { events, rest: text.slice(end + 2) + held };
+}
