@@ -92,11 +92,14 @@ Design assistance (`backend/app/routes/design.py`, `consultant.py`, catalog in `
   with frames `event: <name>\ndata: <json>\n\n`: `delta {text}` per `response.output_text.delta`, then
   `done {messages: [user, assistant]}` after the reply is stored once (cut at 8000 characters) and audited, or
   one `error {message}` with a generic sentence on a failure, an empty reply, `response.failed`/`error` events
-  or the overall 30 s limit (SDK timeout plus a monotonic deadline). An error stores no answer; the question
-  keeps its slot. **Disconnect rule:** if the browser goes away mid-answer, the generator is closed
-  (`_relay` closes it even on cancellation), the OpenAI stream is closed and the partial text is stored when
-  non-empty, so the thread matches what was billed. Only the exception type is logged. The `NoStore` and
-  `BodyLimit` middlewares are pure ASGI, so nothing buffers the stream. Frontend: `apiStream` in `api.js`,
+  or the overall 30 s limit (SDK timeout per read, a per-event deadline check, and a timer that closes a
+  stalled stream at the deadline; a reply already complete is never discarded). An error stores no answer;
+  the question keeps its slot. A failed audit entry is logged and `done` is still sent. **Disconnect rule:**
+  if the browser goes away mid-answer, the generator is closed (`_relay`, and `_EventStream` even when the
+  response is cancelled before its first frame), the OpenAI stream is closed and the partial text is stored
+  when non-empty, so the thread matches what was billed. Streams run in their own thread limit
+  (`STREAM_THREADS`, 8), so they cannot use up the pool shared by the sync routes; a ninth waits. Only the
+  exception type is logged. The `NoStore` and `BodyLimit` middlewares are pure ASGI, so nothing buffers the stream. Frontend: `apiStream` in `api.js`,
   pure `parseSse` in `design-logic.js`; the bubble grows with `textContent` only, the log is `aria-busy`
   while it grows, and the status reads "Reply complete" at the end.
 - **Frontend:** `design.html` (brief, materials, moodboard tabs), `consultant.html`; pure logic in
