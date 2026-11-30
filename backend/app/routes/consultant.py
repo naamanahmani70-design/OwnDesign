@@ -1,11 +1,15 @@
 import json
 import logging
+import time
 from collections import Counter
+from collections.abc import AsyncIterator, Callable, Iterator
 from functools import lru_cache
 from typing import Annotated
 from uuid import UUID
 
+import anyio
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
 from postgrest.exceptions import APIError
 from pydantic import BaseModel, ConfigDict, StringConstraints
 
@@ -21,7 +25,9 @@ router = APIRouter(prefix="/v1/projects/{project_id}/consultant")
 DAILY_MESSAGE_CAP = 30  # user messages per project and user in 24 hours: bounds the cost of one account
 HISTORY_TURNS = 20
 MAX_OUTPUT_TOKENS = 2000  # a reasoning model spends part of this on thinking
-TIMEOUT_SECONDS = 30
+TIMEOUT_SECONDS = 30  # the whole call, streamed or not
+MAX_REPLY = 8000  # characters stored per answer
+FAILED = "The design consultant could not answer. Please try again."
 
 SYSTEM_PROMPT = """You are the design consultant of an interior design studio's platform.
 You help a client think through the design of one home, using the project context below.
@@ -98,8 +104,11 @@ def list_messages(project_id: UUID, user: CurrentUser = Depends(current_user)):
     return ok(rows[::-1])
 
 
-@router.post("/messages", status_code=201)
-def send_message(project_id: UUID, body: MessageBody, user: CurrentUser = Depends(current_user), openai=Depends(get_openai)):
+def _start_turn(project_id: UUID, body: MessageBody, user: CurrentUser, openai) -> tuple[dict, dict, list[dict]]:
+    """The checks shared by both send endpoints, all before the paid call: project, key, then the reserved slot.
+
+    Returns (project, conversation, turns). Raises 403/404/503/429 as plain JSON errors, before any stream starts.
+    """
     project = _writable_project(user, project_id)
     if openai is None:
         raise HTTPException(503, "The design consultant is not available right now")
@@ -131,26 +140,134 @@ def send_message(project_id: UUID, body: MessageBody, user: CurrentUser = Depend
         if error.code == "P0001":
             raise HTTPException(429, "Daily message limit reached. Please come back tomorrow.") from None
         raise
+    return project, conversation, turns
+
+
+def _request(user: CurrentUser, project: dict, turns: list[dict]) -> dict:
+    return {
+        "model": settings().openai_model,
+        "instructions": SYSTEM_PROMPT,
+        "input": [{"role": "user", "content": _context(user, project)}, *turns],
+        "max_output_tokens": MAX_OUTPUT_TOKENS,
+        "reasoning": {"effort": "low"},
+        "store": False,
+        "timeout": TIMEOUT_SECONDS,
+    }
+
+
+def _store_reply(conversation_id: str, reply: str) -> dict:
+    row = {"conversation_id": conversation_id, "role": "assistant", "content": reply[:MAX_REPLY]}
+    return service().table("ai_messages").insert(row).execute().data[0]
+
+
+def _shown(question: str, saved: dict) -> list[dict]:
+    rows = [{"role": "user", "content": question, "created_at": saved["created_at"]}, saved]
+    return [{"role": row["role"], "content": row["content"], "created_at": row["created_at"]} for row in rows]
+
+
+@router.post("/messages", status_code=201)
+def send_message(project_id: UUID, body: MessageBody, user: CurrentUser = Depends(current_user), openai=Depends(get_openai)):
+    project, conversation, turns = _start_turn(project_id, body, user, openai)
     try:
-        response = openai.responses.create(
-            model=settings().openai_model,
-            instructions=SYSTEM_PROMPT,
-            input=[{"role": "user", "content": _context(user, project)}, *turns],
-            max_output_tokens=MAX_OUTPUT_TOKENS,
-            reasoning={"effort": "low"},
-            store=False,
-            timeout=TIMEOUT_SECONDS,
-        )
+        response = openai.responses.create(**_request(user, project, turns))
         reply = (response.output_text or "").strip()
         if not reply:
             raise ValueError("empty reply")
-        saved = service().table("ai_messages").insert(
-            {"conversation_id": conversation["id"], "role": "assistant", "content": reply[:8000]}
-        ).execute().data[0]
+        saved = _store_reply(conversation["id"], reply)
     except Exception as error:
         log.warning("OpenAI call failed: %s", type(error).__name__)
         # The reserved slot stays used: a failed or empty answer may still have been billed, so retries are never free.
-        raise HTTPException(502, "The design consultant could not answer. Please try again.") from None
-    rows = [{"role": "user", "content": body.message, "created_at": saved["created_at"]}, saved]
+        raise HTTPException(502, FAILED) from None
     audit("consultant.message", user.id, studio_id=project["studio_id"], project_id=project["id"])
-    return ok([{"role": row["role"], "content": row["content"], "created_at": row["created_at"]} for row in rows])
+    return ok(_shown(body.message, saved))
+
+
+# ---- streaming (Server-Sent Events over POST) ----------------------------------------------------------
+
+
+def _sse(event: str, data: dict) -> str:
+    # json.dumps escapes line breaks, so the data always stays on one `data:` line.
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+class _StreamFailed(Exception):
+    pass
+
+
+def _reply_events(stream, conversation_id: str, question: str, deadline: float, on_saved: Callable[[], None]) -> Iterator[str]:
+    """Relays OpenAI text deltas as `delta` frames, then stores the reply once and sends `done`.
+
+    A failure, an empty reply or the overall time limit sends one `error` frame with a generic message and stores no
+    answer (the question keeps its slot). If the consumer closes the generator early (the browser went away), the
+    partial text is stored when non-empty, so the thread matches what was billed. The OpenAI stream is always closed.
+    """
+    parts: list[str] = []
+    settled = False  # True once the outcome (stored reply or error) is decided
+    try:
+        try:
+            for event in stream:
+                if time.monotonic() > deadline:
+                    raise TimeoutError
+                kind = getattr(event, "type", None)
+                if kind == "response.output_text.delta" and event.delta:
+                    parts.append(event.delta)
+                    yield _sse("delta", {"text": event.delta})
+                elif kind in ("response.completed", "response.incomplete"):
+                    break  # incomplete (token limit reached) keeps its text, as the plain endpoint does
+                elif kind in ("response.failed", "error"):
+                    raise _StreamFailed
+            if time.monotonic() > deadline:
+                raise TimeoutError
+            reply = "".join(parts).strip()
+            if not reply:
+                raise ValueError("empty reply")
+            saved = _store_reply(conversation_id, reply)
+        except Exception as error:
+            settled = True
+            log.warning("OpenAI stream failed: %s", type(error).__name__)
+            yield _sse("error", {"message": FAILED})
+            return
+        settled = True
+        on_saved()
+        yield _sse("done", {"messages": _shown(question, saved)})
+    finally:
+        stream.close()
+        partial = "".join(parts).strip()
+        if not settled and partial:
+            try:
+                _store_reply(conversation_id, partial)
+                on_saved()
+            except Exception as error:
+                log.warning("Saving a partial reply failed: %s", type(error).__name__)
+
+
+_END = object()
+
+
+async def _relay(events: Iterator[str]) -> AsyncIterator[str]:
+    """Runs the blocking generator in the threadpool and closes it as soon as the response ends, even on a disconnect."""
+    try:
+        while (frame := await anyio.to_thread.run_sync(next, events, _END)) is not _END:
+            yield frame
+    finally:
+        with anyio.CancelScope(shield=True):
+            await anyio.to_thread.run_sync(events.close)
+
+
+@router.post("/messages/stream")
+def stream_message(project_id: UUID, body: MessageBody, user: CurrentUser = Depends(current_user), openai=Depends(get_openai)):
+    project, conversation, turns = _start_turn(project_id, body, user, openai)
+    deadline = time.monotonic() + TIMEOUT_SECONDS
+    try:
+        stream = openai.responses.create(**_request(user, project, turns), stream=True)
+    except Exception as error:
+        log.warning("OpenAI call failed: %s", type(error).__name__)
+        raise HTTPException(502, FAILED) from None
+
+    def on_saved():
+        audit("consultant.message", user.id, studio_id=project["studio_id"], project_id=project["id"])
+
+    events = _reply_events(stream, conversation["id"], body.message, deadline, on_saved)
+    return StreamingResponse(
+        _relay(events), media_type="text/event-stream", headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"}
+    )
