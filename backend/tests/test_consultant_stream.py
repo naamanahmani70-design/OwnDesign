@@ -344,3 +344,88 @@ def test_two_concurrent_streams_near_the_cap_only_one_passes(api, world, fake, a
         worker.join(timeout=30)
     assert sorted(codes) == [200, 429]
     assert len(fake.calls) == 1
+
+
+# ---- review fixes: stalled upstream, audit failure, disconnect through the ASGI app ----------------------
+
+
+class StalledStream(FakeStream):
+    """Sends one delta, then hangs until closed (as a stalled upstream read would), then fails like a closed socket."""
+
+    def __init__(self, events):
+        super().__init__(events)
+        self.released = threading.Event()
+
+    def __iter__(self):
+        yield from self.events
+        self.released.wait(10)
+        raise RuntimeError("stream closed")
+
+    def close(self):
+        self.closed = True
+        self.released.set()
+
+
+def test_stalled_upstream_is_cut_at_the_deadline(world, admin):
+    convo = admin.table("ai_conversations").select("id").eq("project_id", world.mine["id"]).execute().data[0]["id"]
+    count = lambda: len(admin.table("ai_messages").select("id").eq("conversation_id", convo).execute().data)  # noqa: E731
+    before = count()
+    stream = StalledStream([delta("Half")])
+    started = time.monotonic()
+    frames = list(consultant._reply_events(stream, convo, "q", time.monotonic() + 0.3, lambda: None))
+    assert time.monotonic() - started < 5
+    assert frames[-1] == f'event: error\ndata: {json.dumps({"message": FRIENDLY})}\n\n'
+    assert stream.closed and count() == before  # an error stores no answer
+
+
+def test_audit_failure_still_sends_done(world, admin):
+    convo = admin.table("ai_conversations").select("id").eq("project_id", world.mine["id"]).execute().data[0]["id"]
+
+    def broken_audit():
+        raise RuntimeError("secret-audit")
+
+    frames = list(consultant._reply_events(FakeStream([delta("Fine"), DONE]), convo, "q", time.monotonic() + 30, broken_audit))
+    assert frames[-1].startswith("event: done") and "secret" not in "".join(frames)
+
+
+def test_disconnect_through_the_app_closes_upstream_and_keeps_partial_text(api, world, fake, admin):
+    """Drives the real ASGI stack: the client goes away after the first delta reaches it."""
+    import asyncio
+
+    fake.pause = 0.2
+    fake.script = [delta("Partial"), delta(" more"), delta(" text"), delta(" never"), delta(" sent"), DONE]
+    body = json.dumps({"message": "goodbye"}).encode()
+    scope = {
+        "type": "http", "asgi": {"version": "3.0", "spec_version": "2.0"}, "http_version": "1.1", "method": "POST",
+        "scheme": "http", "path": stream_url(world.mine), "raw_path": stream_url(world.mine).encode(), "query_string": b"",
+        "root_path": "", "server": ("testserver", 80), "client": ("127.0.0.1", 1234),
+        "headers": [(b"host", b"testserver"), (b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()),
+                    (b"authorization", world.client.headers["Authorization"].encode())],
+    }  # fmt: skip
+    received = []
+
+    async def run():
+        first_delta = asyncio.Event()
+        requested = False
+
+        async def receive():
+            nonlocal requested
+            if not requested:
+                requested = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            await first_delta.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            received.append(message)
+            if message["type"] == "http.response.body" and b"event: delta" in message.get("body", b""):
+                first_delta.set()
+
+        await asyncio.wait_for(app(scope, receive, send), 20)
+
+    asyncio.run(run())
+    assert received[0]["status"] == 200
+    stream = fake.streams[-1]
+    assert stream.closed and stream.consumed < len(fake.script)
+    last = thread(api, world.mine, world.client)[-1]
+    assert last["role"] == "assistant" and last["content"].startswith("Partial") and "never" not in last["content"]
