@@ -429,3 +429,29 @@ def test_disconnect_through_the_app_closes_upstream_and_keeps_partial_text(api, 
     assert stream.closed and stream.consumed < len(fake.script)
     last = thread(api, world.mine, world.client)[-1]
     assert last["role"] == "assistant" and last["content"].startswith("Partial") and "never" not in last["content"]
+
+
+def test_response_cancelled_before_the_body_still_closes_upstream():
+    """The browser is gone before the first frame: the reply generator never starts, the OpenAI stream is still closed."""
+    import asyncio
+
+    from starlette.requests import ClientDisconnect
+
+    stream = FakeStream([delta("never read"), DONE])
+    started = []
+
+    def events():
+        started.append(True)
+        yield from consultant._reply_events(stream, "unused", "q", time.monotonic() + 30, lambda: None)
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        raise OSError("client gone")
+
+    response = consultant._EventStream(events(), stream)
+    scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}}
+    with pytest.raises(ClientDisconnect):
+        asyncio.run(response(scope, receive, send))
+    assert stream.closed and started == []
