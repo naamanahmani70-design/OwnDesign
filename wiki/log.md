@@ -153,3 +153,8 @@ disconnect test). The walking figure review found low items only. On merged `dev
 stream, home, hardening and deploy-config tests 159 passed. Deployed to the dev environment. Through Railway the stream
 answered 200 `text/event-stream`, the first words after 7.9 s, 64 deltas, ended with `done`. `OPENAI_API_KEY` was set
 in both environments; the account needed credit first. Pages: [open-items](open-items.md).
+
+## [2026-11-30] infra | Production updated to dev
+`main` fast-forwarded to `dev` (`5e7ad2e`) on the user's request, bringing the walking figure and the streamed
+consultant reply; both production services deployed by hand. `test_deployed.py` 9 passed with `DEPLOY_ENV=production`;
+one streamed reply through production: 200, the first words after 9.7 s, 54 deltas, ended with `done`.
