@@ -35,6 +35,10 @@ End to end, regression (both full suites) and edge cases for the change (`CLAUDE
 
 ## Last result
 
+2026-11-30, `dev` with the walking figure and the consultant stream (`9be3980`): backend 247 passed, 9 skipped
+(`test_deployed.py` without a target), 2 failed (the two sign-up journeys, below). Run the suite alone: two runs at
+the same time against one Supabase project delete each other's test users and fail with `supabase_auth` errors.
+
 2026-11-30 (consultant streaming, branch `feature/consultant-streaming`): backend 239 passed, 9 skipped, **2 failed**
 (the same two `test_e2e.py` journeys as below, failing before the change); frontend 53 passed. New: 31 tests in
 `test_consultant_stream.py`, 5 browser tests in `test_e2e_design.py`, 10 `parseSse` tests. A manual check through
